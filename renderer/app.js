@@ -18,7 +18,7 @@ const I18N = {
     'nav.catalog': 'Модпаки', 'nav.skin': 'Редактор скина', 'nav.account': 'Аккаунт и настройки', 'nav.admin': 'Админ-панель', 'nav.chat': 'Сообщения',
     'acct.guest': 'Гость', 'acct.none': 'аккаунт не выбран', 'acc.offlineShort': 'офлайн',
     // запуск
-    'play': 'ИГРАТЬ', 'stop': 'СТОП', 'launching': 'ЗАПУСК…', 'prog.ready': 'Готов к запуску',
+    'play': 'ИГРАТЬ', 'stop': 'СТОП', 'launching': 'ЗАПУСК…', 'prog.ready': 'Готов к запуску', 'play.crashed': 'Игра закрылась с ошибкой (код {code}). Журнал — во вкладке «Журнал». Если повторяется — напишите в поддержку',
     'q.folder': 'Папка игры', 'q.folderTitle': 'Открыть папку игры', 'q.mods': 'Моды', 'q.rp': 'Ресурспаки', 'q.shaders': 'Шейдеры', 'q.saves': 'Миры',
     'tab.files': 'Файлы', 'tab.mods': 'Установка модов', 'tab.res': 'Ресурсы', 'tab.set': 'Настройки сборки', 'tab.log': 'Журнал',
     // файлы
@@ -205,7 +205,7 @@ const I18N = {
     'nav.catalog': 'Modpacks', 'nav.skin': 'Skin editor', 'nav.account': 'Account & settings', 'nav.admin': 'Admin panel', 'nav.chat': 'Messages',
     'acct.guest': 'Guest', 'acct.none': 'no account selected', 'acc.offlineShort': 'offline',
     // play
-    'play': 'PLAY', 'stop': 'STOP', 'launching': 'LAUNCHING…', 'prog.ready': 'Ready to launch',
+    'play': 'PLAY', 'stop': 'STOP', 'launching': 'LAUNCHING…', 'prog.ready': 'Ready to launch', 'play.crashed': 'The game exited with an error (code {code}). See the Journal tab. If it keeps happening — contact support',
     'q.folder': 'Game folder', 'q.folderTitle': 'Open the game folder', 'q.mods': 'Mods', 'q.rp': 'Resource packs', 'q.shaders': 'Shaders', 'q.saves': 'Worlds',
     'tab.files': 'Files', 'tab.mods': 'Mods', 'tab.res': 'Resources', 'tab.set': 'Instance settings', 'tab.log': 'Log',
     // files
@@ -656,12 +656,12 @@ function setProg(text, frac) {
 }
 $('#bPlay').innerHTML = `<i data-i="play"></i><span id="playTxt">${t('play')}</span>`;
 $('#bPlay').onclick = async () => {
-  if (S.playing) { await api.invoke('stop'); return; }
+  if (S.playing) { S.stopping = true; await api.invoke('stop'); return; }
   if (updInfo && updInfo.forced) { toast(t('upd.forcedPlay'), 'warn'); $('#updNow').click(); return; }   // ниже минимальной версии — сначала обновление
   const i = cur(); if (!i) return;
   if (!S.st.account) { toast(t('err.loginFirst'), 'warn'); go('account'); return; }
   S.busy = true; setPlayUi(); setTab('log');
-  try { await api.invoke('play', i.id); S.playing = true; await refresh(); }
+  try { await api.invoke('play', i.id); S.playing = true; S.playTs = Date.now(); await refresh(); }
   catch (e) {
     toast(errMsg(e), 'err'); log('Error: ' + errMsg(e)); setProg(t('prog.ready'), 0);
     // Show repair button if crash
@@ -675,7 +675,11 @@ $('#bPlay').onclick = async () => {
   S.busy = false; setPlayUi();
 };
 api.onProgress(p => setProg(p.text, p.frac));
-api.onClosed(() => { S.playing = false; S.busy = false; setPlayUi(); setProg(t('prog.ready'), 0); });
+api.onClosed(code => {
+  const crashed = S.playing && !S.stopping && code && code !== 0 && Date.now() - (S.playTs || 0) < 120000;
+  S.playing = false; S.busy = false; S.stopping = false; setPlayUi(); setProg(t('prog.ready'), 0);
+  if (crashed) toast(t('play.crashed', { code }), 'err');
+});
 const logEl = $('#log');
 function log(m) { logEl.textContent += String(m).replace(/\s+$/, '') + '\n'; if (logEl.textContent.length > 120000) logEl.textContent = logEl.textContent.slice(-80000); logEl.scrollTop = logEl.scrollHeight; }
 api.onLog(log);

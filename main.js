@@ -247,7 +247,9 @@ async function xboxChain(msAccess) {
   if (pr.status === 404) throw new Error('На этом аккаунте нет Minecraft: Java Edition. Купите игру или войдите другим аккаунтом.');
   if (!pr.ok) throw new Error(`Профиль Minecraft: ошибка ${pr.status}`);
   const p = await pr.json();
-  return { name: p.name, id: p.id, mcToken: m.j.access_token };
+  let xuid;                                          // 26.x передаёт --xuid числом; он уже есть в mcToken
+  try { xuid = JSON.parse(Buffer.from(m.j.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')).xuid; } catch {}
+  return { name: p.name, id: p.id, mcToken: m.j.access_token, xuid };
 }
 async function finishLogin(tokens, scope) {
   const res = await xboxChain(tokens.access_token);
@@ -440,6 +442,47 @@ async function ensureTntBadge(inst) {
   catch (e) { log('TnT: значок не установлен — ' + (e.message || e)); }
 }
 
+// ---------- JVM-аргументы из манифеста версии ----------
+// MCLC шлёт свой старый набор, а новые версии (26.x) без аргументов манифеста
+// падают нативно (0xC0000409): StackShadowPages, --enable-native-access, natives/java.
+function manifestJvmArgs(meta, nativesDir, launcherVer) {
+  const items = meta && meta.arguments && Array.isArray(meta.arguments.jvm) ? meta.arguments.jvm : [];
+  if (!items.length) return [];
+  const osName = { win32: 'windows', darwin: 'osx', linux: 'linux' }[process.platform];
+  const features = { is_demo_user: false, has_custom_resolution: false, has_quick_plays_support: false, is_quick_play_singleplayer: false, is_quick_play_multiplayer: false, is_quick_play_realms: false };
+  const match = r => (!r.os || ((!r.os.name || r.os.name === osName) && (!r.os.arch || (r.os.arch === 'x86' ? process.arch === 'ia32' : process.arch === r.os.arch))))
+    && (!r.features || Object.entries(r.features).every(([k, v]) => features[k] === !!v));
+  const out = [];
+  for (const it of items) {
+    if (typeof it === 'string') { out.push(it); continue; }
+    let ok = false;                                  // побеждает последнее подходящее правило
+    for (const r of it.rules || []) if (match(r)) ok = r.action !== 'disallow';
+    if (!ok) continue;
+    if (typeof it.value === 'string') out.push(it.value); else out.push(...it.value);
+  }
+  return out
+    .filter((s, i, a) => !(s === '-cp' && a[i + 1] === '${classpath}') && s !== '${classpath}')
+    .map(s => s.replace(/\$\{natives_directory\}/g, nativesDir)
+      .replace(/\$\{launcher_name\}/g, 'TnT')
+      .replace(/\$\{launcher_version\}/g, launcherVer));
+}
+
+// 26.x ждёт natives в natives/<ver>/java — распаковываем natives-jars, как официальный лаунчер
+async function ensureNativesJava(nativesDir) {
+  const dst = path.join(nativesDir, 'java');
+  try { if (fs.existsSync(dst) && fs.readdirSync(dst).length) return; } catch {}
+  const base = { win32: 'natives-windows', darwin: 'natives-macos', linux: 'natives-linux' }[process.platform];
+  if (!base) return;
+  const suffix = `-${base}${process.arch === 'arm64' ? '-arm64' : ''}.jar`;
+  const jars = [];
+  const walk = d => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p2 = path.join(d, e.name); if (e.isDirectory()) walk(p2); else if (e.name.endsWith(suffix)) jars.push(p2); } } catch {} };
+  walk(path.join(sharedDir, 'libraries'));
+  if (!jars.length) return;                          // библиотеки ещё не скачаны: LWJGL распакует сам, доложим со следующего запуска
+  fs.mkdirSync(dst, { recursive: true });
+  for (const j of jars) { try { await extract(j, { dir: dst }); } catch (e) { log('natives: не распакован ' + path.basename(j) + ' — ' + (e.message || e)); } }
+  log('natives: ' + jars.length + ' jar → ' + path.join('natives', path.basename(nativesDir), 'java'));
+}
+
 ipcMain.handle('play', async (_, id) => {
   if (child) throw new Error('Игра уже запущена');
   if (!cfg.account) throw new Error('Сначала войдите в аккаунт');
@@ -454,12 +497,18 @@ ipcMain.handle('play', async (_, id) => {
   const meta = await getJson(entry.url);
   const javaPath = await ensureJava(meta.javaVersion?.majorVersion || 8);
   const extra = await prepareLoader(inst);
+  // требования версии игры из манифеста (без них 26.x падает нативно сразу после старта)
+  const nativesDir = path.join(sharedDir, 'natives', inst.version);
+  const manifestJvm = manifestJvmArgs(meta, nativesDir, app.getVersion());
+  for (const sub of ['java', 'jna', 'lwjgl', 'netty']) { try { fs.mkdirSync(path.join(nativesDir, sub), { recursive: true }); } catch {} }
+  if (manifestJvm.some(s => s.includes(nativesDir + '/java'))) await ensureNativesJava(nativesDir);
 
   let authorization;
   if (cfg.account.type === 'microsoft') {
     prog('Проверяю аккаунт Microsoft…', 0);
     const r = await msRefresh();
-    authorization = { access_token: r.mcToken, client_token: crypto.randomUUID(), uuid: r.id, name: r.name, user_properties: '{}', meta: { type: 'msa', demo: false } };
+    if (!cfg.clientId) { cfg.clientId = crypto.randomUUID(); saveCfg(); }   // стабильный --clientId
+    authorization = { access_token: r.mcToken, client_token: crypto.randomUUID(), uuid: r.id, name: r.name, user_properties: '{}', meta: { type: 'msa', demo: false, xuid: r.xuid, clientId: cfg.clientId } };
   } else {
     authorization = await Authenticator.getAuth(cfg.account.name);
     if (cfg.skinUuid) { authorization.uuid = cfg.skinUuid; log(`Скин игрока ${cfg.skinNick} (через его UUID, без модов)`); }
@@ -481,6 +530,7 @@ ipcMain.handle('play', async (_, id) => {
       const args = (inst.jvm || '').split(/\s+/).filter(Boolean);
       if (process.platform === 'darwin' && !args.includes('-XstartOnFirstThread')) args.unshift('-XstartOnFirstThread');   // macOS: без него SDL не получает видеосистему
       if (inst.optimize && !args.some(a => /^-XX:/.test(a))) args.push('-XX:+UseG1GC', '-XX:+ParallelRefProcEnabled', '-XX:MaxGCPauseMillis=40', '-XX:+UnlockExperimentalVMOptions', '-XX:+DisableExplicitGC');   // FPS-пресет
+      args.push(...manifestJvm);   // требования версии игры (26.x: StackShadowPages, native-access, natives/java)
       return args;
     })(),
     overrides: { gameDirectory: instDir(inst) },
